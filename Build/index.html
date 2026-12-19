@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#101828">
+  <title>Creature Cam</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0b1120; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+    #game { position: fixed; left: 0; top: 0; width: 100vw; height: 100vh; height: 100dvh; display: block; background: #000; outline: none; }
+    #load { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #fff; font: 600 18px/1.4 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #101828; letter-spacing: 0.04em; }
+    #load b { font-size: 34px; letter-spacing: 0.06em; } #load b span { color: #5ce0d6; }
+    #bar { width: 240px; height: 6px; border-radius: 3px; background: #2a3550; margin-top: 18px; overflow: hidden; }
+    #fill { width: 0; height: 100%; background: #5ce0d6; transition: width 0.2s; }
+    #note { margin-top: 14px; font-size: 13px; font-weight: 400; color: #9fb0d0; text-align: center; max-width: 320px; }
+    #turn { display: none; position: fixed; inset: 0; align-items: center; justify-content: center; text-align: center; color: #fff; font: 600 18px -apple-system, Roboto, Arial, sans-serif; background: rgba(11, 17, 32, 0.92); z-index: 5; }
+    @media (orientation: portrait) and (max-width: 820px) { body.playing #turn { display: flex; } }
+  </style>
+</head>
+<body>
+  <canvas id="game" tabindex="-1"></canvas>
+  <div id="load"><b>CREATURE <span>CAM</span></b><div id="bar"><div id="fill"></div></div><div id="note">Loading… allow the camera when asked. Hold the phone sideways.</div></div>
+  <div id="turn">Turn your phone sideways ↻</div>
+
+  <!-- Person detector for the browser (MediaPipe). The game hands it camera frames and reads back people, faces and a body mask. -->
+  <script type="module">
+    const S = window.CraftVisionWeb = { ready: false, failed: false, busy: false, seq: 0, boxes: [], faces: [], mask: null, ms: 0 };
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+    const models = "https://storage.googleapis.com/mediapipe-models";
+    let det = null, face = null, seg = null;
+    const big = document.createElement("canvas"), small = document.createElement("canvas");
+    const bctx = big.getContext("2d"), sctx = small.getContext("2d", { willReadFrequently: false });
+    try {
+      const mp = await import(base + "/vision_bundle.mjs");
+      const files = await mp.FilesetResolver.forVisionTasks(base + "/wasm");
+      const opts = (path) => ({ modelAssetPath: models + path, delegate: "GPU" });
+      det = await mp.ObjectDetector.createFromOptions(files, { baseOptions: opts("/object_detector/efficientdet_lite0/float16/1/efficientdet_lite0.tflite"), runningMode: "IMAGE", scoreThreshold: 0.35, categoryAllowlist: ["person"], maxResults: 8 });
+      try { face = await mp.FaceDetector.createFromOptions(files, { baseOptions: opts("/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"), runningMode: "IMAGE", minDetectionConfidence: 0.5 }); } catch (e) { console.warn("face detector unavailable", e); }
+      try { seg = await mp.ImageSegmenter.createFromOptions(files, { baseOptions: opts("/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"), runningMode: "IMAGE", outputConfidenceMasks: true, outputCategoryMask: false }); } catch (e) { console.warn("body mask unavailable", e); }
+      S.ready = true;
+    } catch (e) { console.warn("Creature Cam: person detector could not load", e); S.failed = true; }
+
+    // px: RGBA rows from the game (bottom row first). Results go back in picture coordinates 0..1, origin bottom-left.
+    S.run = (px, w, h, mw, mh) => {
+      const t0 = performance.now();
+      try {
+        if (big.width !== w || big.height !== h) { big.width = w; big.height = h; }
+        bctx.putImageData(new ImageData(px, w, h), 0, 0);
+        const sw = Math.min(640, w), sh = Math.round(h * sw / w);
+        if (small.width !== sw || small.height !== sh) { small.width = sw; small.height = sh; }
+        sctx.save(); sctx.setTransform(1, 0, 0, -1, 0, sh); sctx.drawImage(big, 0, 0, sw, sh); sctx.restore(); // upright
+        const toUv = (b) => [b.originX / sw, 1 - (b.originY + b.height) / sh, b.width / sw, b.height / sh];
+        const boxes = [];
+        for (const d of det.detect(small).detections) boxes.push(...toUv(d.boundingBox));
+        const faces = [];
+        if (face) for (const d of face.detect(small).detections) faces.push(...toUv(d.boundingBox));
+        let mask = null;
+        if (seg) {
+          const r = seg.segment(small);
+          const cm = r.confidenceMasks && r.confidenceMasks.length ? r.confidenceMasks[r.confidenceMasks.length - 1] : null;
+          if (cm) {
+            const f = cm.getAsFloat32Array(), mwid = cm.width, mhei = cm.height;
+            mask = new Uint8Array(mw * mh);
+            for (let y = 0; y < mh; y++) {
+              const sy = Math.min(mhei - 1, Math.floor((1 - (y + 0.5) / mh) * mhei));
+              for (let x = 0; x < mw; x++) {
+                const sx = Math.min(mwid - 1, Math.floor((x + 0.5) / mw * mwid));
+                mask[y * mw + x] = Math.max(0, Math.min(255, f[sy * mwid + sx] * 255));
+              }
+            }
+          }
+          if (r.close) r.close();
+        }
+        S.boxes = boxes; S.faces = faces; if (mask) S.mask = mask;
+        S.ms = performance.now() - t0; S.seq++;
+      } catch (e) { console.warn("detector error", e); }
+      S.busy = false;
+    };
+  </script>
+
+  <script>
+    // phone tilt (reload by tipping the phone 45°) — iPhones ask permission on the first tap
+    window.CraftTilt = { x: 0, y: 0, z: 0, has: false };
+    window.addEventListener("devicemotion", function (e) {
+      var g = e.accelerationIncludingGravity; if (!g || g.x === null) return;
+      window.CraftTilt.x = g.x; window.CraftTilt.y = g.y; window.CraftTilt.z = g.z; window.CraftTilt.has = true;
+    });
+    var firstTap = function () {
+      try { if (window.DeviceMotionEvent && DeviceMotionEvent.requestPermission) DeviceMotionEvent.requestPermission().catch(function () {}); } catch (e) {}
+      try { var el = document.documentElement; if (el.requestFullscreen) el.requestFullscreen({ navigationUI: "hide" }).then(function () { if (screen.orientation && screen.orientation.lock) screen.orientation.lock("landscape").catch(function () {}); }).catch(function () {}); } catch (e) {}
+      window.removeEventListener("pointerup", firstTap);
+    };
+    window.addEventListener("pointerup", firstTap);
+    document.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+    // opened straight from a file: browsers block that, so explain instead of showing an error
+    if (location.protocol === "file:") {
+      document.getElementById("bar").style.display = "none";
+      document.getElementById("note").innerHTML = "This game has to be opened from a website, not straight from a file.<br><br>" +
+        "<b style='font-size:15px'>On this Mac:</b> double-click “Play in browser (Mac)” next to the Web folder.<br><br>" +
+        "<b style='font-size:15px'>On your phone:</b> upload what is inside the Web folder to a GitHub repository and turn on GitHub Pages (see “How to play on your phone”), then open its link.";
+      throw new Error("open from a website");
+    }
+    var canvas = document.getElementById("game");
+    var script = document.createElement("script");
+    script.src = "Build/Web.loader.js";
+    script.onload = function () {
+      createUnityInstance(canvas, {
+        dataUrl: "Build/Web.data",
+        frameworkUrl: "Build/Web.framework.js",
+        codeUrl: "Build/Web.wasm",
+        streamingAssetsUrl: "StreamingAssets",
+        companyName: "Craft Anything",
+        productName: "Creature Cam",
+        productVersion: "1.0",
+        devicePixelRatio: Math.min(window.devicePixelRatio || 1, 2)
+      }, function (p) { document.getElementById("fill").style.width = Math.round(p * 100) + "%"; })
+      .then(function () { document.getElementById("load").style.display = "none"; document.body.classList.add("playing"); })
+      .catch(function (e) { document.getElementById("note").textContent = "Could not start: " + e; });
+    };
+    document.body.appendChild(script);
+  </script>
+</body>
+</html>
